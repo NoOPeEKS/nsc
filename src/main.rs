@@ -6,7 +6,7 @@ use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
 
 use std::ffi::CString;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -161,7 +161,22 @@ fn main() -> anyhow::Result<()> {
             }
         }
         "start" => {
-            todo!("Start command not implemented.")
+            // nsc start <id>
+            let id = &args[2];
+            let fifo_path = format!("/run/nsc/{id}/exec.fifo");
+            let fifo_path = Path::new(&fifo_path);
+
+            if !fifo_path.exists() {
+                anyhow::bail!(
+                    "Cannot start a container whose fifo.exec does not exist. Container was not created or does not exist"
+                );
+            }
+
+            // Write 1 byte to the FIFO to wake up the init'd container.
+            let mut fifo = std::fs::OpenOptions::new().write(true).open(fifo_path)?;
+            fifo.write_all(&[0])?;
+
+            println!("Container {id} started successfully.");
         }
         "kill" => {
             todo!("Kill command not implemented.")
