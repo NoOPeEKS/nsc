@@ -179,7 +179,47 @@ fn main() -> anyhow::Result<()> {
             println!("Container {id} started successfully.");
         }
         "kill" => {
-            todo!("Kill command not implemented.")
+            // nsc kill <id>
+            // Kill uses the cgroupsv2 cgroup.kill = 1 to send SIGKILL to all the processes in the
+            // cgroup and its descendants.
+            let id = &args[2];
+            let cgroup_path = format!("/sys/fs/cgroup/container-{id}");
+            let cgroup_dir = Path::new(&cgroup_path);
+            let cgroup_kill_file = cgroup_dir.join("cgroup.kill");
+            if cgroup_kill_file.exists() {
+                std::fs::write(&cgroup_kill_file, "1")?;
+            } else {
+                anyhow::bail!(
+                    "Could not locate container's group.kill file. Container has not been killed."
+                );
+            }
+
+            // Poll for some time to check if the cgroup pids file is empty (container killed).
+            let procs_file = cgroup_dir.join("cgroup.procs");
+            for _ in 0..50 {
+                if let Ok(content) = std::fs::read_to_string(&procs_file) {
+                    if content.trim().is_empty() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            // Remove cgroup directory after polling
+            if cgroup_dir.exists() {
+                std::fs::remove_dir(cgroup_dir)?;
+            }
+
+            // Remove runtime state dir altogether too for the container.
+            let state_dir = format!("/run/nsc/{id}");
+            let state_dir = Path::new(&state_dir);
+            if state_dir.exists() {
+                std::fs::remove_dir_all(state_dir)?;
+            }
+
+            println!("Container '{id}' removed and cleaned up.");
         }
         _ => {}
     }
