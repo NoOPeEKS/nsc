@@ -1,10 +1,13 @@
 use nix::mount::umount2;
 use nix::mount::{MntFlags, MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
+use nix::sys::stat::Mode;
 use nix::sys::wait::waitpid;
-use nix::unistd::{ForkResult, fork};
-use nix::unistd::{pivot_root, sethostname};
+use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
+
+use std::ffi::CString;
 use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::{path::Path, process};
@@ -50,6 +53,70 @@ fn main() -> anyhow::Result<()> {
                     return Err(err.into());
                 }
             }
+        }
+        "create" => {
+            // nsc create <id> <rootfs> <command> <pidfilepath>
+            let id = &args[2];
+            let rootfs = &args[3];
+            let command = &args[4];
+            let pidfile = &args[5];
+
+            let container_state_path = format!("/run/nsc/{id}");
+            let container_state_path = Path::new(&container_state_path);
+            std::fs::create_dir_all(container_state_path)?;
+
+            let fifo_path = container_state_path.join("exec.fifo");
+            if !fifo_path.exists() {
+                mkfifo(&fifo_path, Mode::S_IRWXU)?;
+            }
+
+            let (ready_read, ready_write) = nix::unistd::pipe()?;
+            unshare(CloneFlags::CLONE_NEWPID)?;
+
+            match unsafe { fork() }? {
+                ForkResult::Parent { child } => {
+                    drop(ready_write);
+                    let mut buf: [u8; 1] = [0];
+                    // Read only 1 byte that signals child is ready.
+                    _ = nix::unistd::read(ready_read, &mut buf)?;
+                    // Create the pid file for the future.
+                    std::fs::write(Path::new(pidfile), child.as_raw().to_string())?;
+                    // TODO: Create state file JSON in /run/nsc/<id>/state.json
+                    return Ok(());
+                }
+                ForkResult::Child => {
+                    drop(ready_read);
+                    let write_pipe_fd = ready_write.as_raw_fd();
+
+                    // Make child get it's own namespaces.
+                    unshare(
+                        CloneFlags::CLONE_NEWNS
+                            | CloneFlags::CLONE_NEWNET
+                            | CloneFlags::CLONE_NEWUTS,
+                    )?;
+
+                    let self_cmd =
+                        CString::new("/proc/self/exe")?;
+                    let self_args_owned = [
+                        std::ffi::CString::new("nsc")?,
+                        std::ffi::CString::new("init")?,
+                        std::ffi::CString::new(id.as_str())?,
+                        std::ffi::CString::new(rootfs.clone())?,
+                        std::ffi::CString::new(command.clone())?,
+                        std::ffi::CString::new(fifo_path.to_string_lossy().as_ref())?,
+                        std::ffi::CString::new(write_pipe_fd.to_string())?,
+                    ];
+                    let self_args: Vec<&std::ffi::CStr> =
+                        self_args_owned.iter().map(|s| s.as_c_str()).collect();
+                    let empty_env: &[&std::ffi::CStr] = &[];
+                    nix::unistd::execve(self_cmd.as_c_str(), &self_args, empty_env)?;
+                    // Now this is inside the "init" match statement and continues there.
+                }
+            }
+        }
+        "init" => {
+            // nsc init <id> <rootfs> <command> <fifopath> <pipe_fd>
+            todo!("Init command not implemented.")
         }
         "start" => {
             todo!("Start command not implemented.")
