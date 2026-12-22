@@ -6,7 +6,7 @@ use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
 
 use std::ffi::CString;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -22,6 +22,7 @@ fn main() -> anyhow::Result<()> {
 
     match args[1].as_str() {
         "run" => {
+            // nsc run <rootfs> <initcmd> <initcmd_args>
             let rootfs = Path::new(&args[2]);
             let cmd_name = &args[3];
             // TODO: Check what happens if no cmd args.
@@ -46,7 +47,7 @@ fn main() -> anyhow::Result<()> {
                             | CloneFlags::CLONE_NEWNS
                             | CloneFlags::CLONE_NEWUTS,
                     )?;
-                    setup_container(rootfs)?;
+                    setup_container(rootfs, None)?;
                     // Replaces this process with the target command (which stays PID 1)
                     // Only returns if exec fails.
                     let err = Command::new(cmd_name).args(cmd_args).exec();
@@ -95,8 +96,7 @@ fn main() -> anyhow::Result<()> {
                             | CloneFlags::CLONE_NEWUTS,
                     )?;
 
-                    let self_cmd =
-                        CString::new("/proc/self/exe")?;
+                    let self_cmd = CString::new("/proc/self/exe")?;
                     let self_args_owned = [
                         std::ffi::CString::new("nsc")?,
                         std::ffi::CString::new("init")?,
@@ -116,7 +116,49 @@ fn main() -> anyhow::Result<()> {
         }
         "init" => {
             // nsc init <id> <rootfs> <command> <fifopath> <pipe_fd>
-            todo!("Init command not implemented.")
+            let id = &args[2];
+            let rootfs = &args[3];
+            let command = &args[4];
+            let fifo_path = Path::new(&args[5]);
+            let pipe_fd: std::os::fd::RawFd = args[6].parse()?;
+
+            // Important to always open the fifo pipe before doing the pivot_root syscall, otherwise
+            // it won't be accessible to us. Open pipes survive pivot_root.
+            // Opening with O_RDWR avoids being a blocking operation right now, keeping the FD alive
+            // across pivot_root.
+            let fifo = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo_path)?;
+
+            // Mount directories and treat the container.
+            setup_container(Path::new(rootfs), Some(id))?;
+
+            // Signal to the nsc create command that invoked that we've already setup the container
+            let signal: [u8; 1] = [0];
+            let pipe = unsafe { std::os::fd::BorrowedFd::borrow_raw(pipe_fd) };
+            nix::unistd::write(pipe, &signal)?;
+            nix::unistd::close(pipe_fd)?;
+
+            // Block waiting for `nsc start` to send the start signal.
+            // We read 1 byte from the FIFO. Because nothing has written to it yet, the kernel puts
+            // the container to sleep, and wakes it up when the `nsc start` signal arrives.
+            let mut fifo = fifo;
+            let mut start_buf: [u8; 1] = [0];
+            fifo.read_exact(&mut start_buf)?;
+            drop(fifo);
+
+            let cmd_parts: Vec<&str> = command.split_whitespace().collect();
+            if cmd_parts.is_empty() {
+                anyhow::bail!("Command cannot be empty");
+            }
+            if cmd_parts.len() > 1 {
+                let err = Command::new(cmd_parts[0]).args(&cmd_parts[1..]).exec();
+                return Err(err.into());
+            } else {
+                let err = Command::new(cmd_parts[0]).exec();
+                return Err(err.into());
+            }
         }
         "start" => {
             todo!("Start command not implemented.")
@@ -130,9 +172,14 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn setup_container(rootfs: &Path) -> anyhow::Result<()> {
+fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
     // First create the cGroup for the container
-    let cgroup = Path::new("/sys/fs/cgroup/demo-container");
+    let cgroup = if let Some(id_str) = id {
+        format!("/sys/fs/cgroup/container-{id_str}")
+    } else {
+        "/sys/fs/cgroup/demo-container".to_string()
+    };
+    let cgroup = Path::new(&cgroup);
     match std::fs::create_dir(cgroup) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -173,8 +220,8 @@ fn setup_container(rootfs: &Path) -> anyhow::Result<()> {
     std::env::set_current_dir("/")?;
     umount2(".oldroot", MntFlags::MNT_DETACH)?;
 
-    // Mount the proc vfs.
-    std::fs::create_dir_all(rootfs.join("proc"))?;
+    // Mount the proc vfs. We create /proc directly because we already pivot_root'd
+    std::fs::create_dir_all("/proc")?;
     mount(
         Some("proc"),
         "/proc",
