@@ -202,7 +202,10 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
     }
     // Protect against fork bombs just in case.
     std::fs::write(cgroup.join("pids.max"), "20")?;
-    std::fs::write(cgroup.join("cgroup.procs"), process::id().to_string())?;
+    // We use pid = 0 instead of process::id() because 0 in Linux means "the pid of the current
+    // process". We could still use process::id() because even though it'd be 1, Linux translates it
+    // to the real PID, but for explicitness we use 0.
+    std::fs::write(cgroup.join("cgroup.procs"), "0")?;
     // After creating the cgroup for the current container process in the host filesystem, isolate
     // the cgroup namespace for the container so it can't see it.
     unshare(CloneFlags::CLONE_NEWCGROUP)?;
