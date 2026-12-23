@@ -303,12 +303,67 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
     // Mount and treat the /dev vfs.
     setup_dev_vfs()?;
 
-    // TODO: Mount and treat the /sys vfs.
+    // Mount and treat the /sys vfs.
+    setup_sys_vfs()?;
 
     // Remove old root after unmounting.
     let _ = std::fs::remove_dir("/.oldroot");
 
     sethostname("container")?;
+
+    Ok(())
+}
+
+fn setup_sys_vfs() -> anyhow::Result<()> {
+    match std::fs::create_dir("/sys") {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            anyhow::bail!("An error occurred when trying to check/create container /sys vfs: {e}")
+        }
+    }
+
+    let default_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+    let ro_flags = default_flags | MsFlags::MS_RDONLY;
+
+    // Mount sysfs.
+    mount(
+        Some("sysfs"),
+        "/sys",
+        Some("sysfs"),
+        default_flags,
+        None::<&str>,
+    )?;
+
+    // Mount subordinate cgroup2 filesystem. This will be already isolated because when we forked,
+    // we setup the container unsharing the CGROUP namespace.
+    std::fs::create_dir_all("/sys/fs/cgroup")?;
+    mount(
+        Some("cgroup2"),
+        "/sys/fs/cgroup",
+        Some("cgroup2"),
+        default_flags,
+        None::<&str>,
+    )?;
+
+    // Make the /sys and /sys/fs/cgroup vfs read only by the container, by remounting them binded
+    // with read only flags.
+
+    mount(
+        None::<&str>,
+        "/sys",
+        None::<&str>,
+        MsFlags::MS_REMOUNT | MsFlags::MS_BIND | ro_flags,
+        None::<&str>,
+    )?;
+
+    mount(
+        None::<&str>,
+        "/sys/fs/cgroup",
+        None::<&str>,
+        MsFlags::MS_REMOUNT | MsFlags::MS_BIND | ro_flags,
+        None::<&str>,
+    )?;
 
     Ok(())
 }
