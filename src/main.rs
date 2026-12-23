@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process;
@@ -9,7 +10,7 @@ use std::process::Command;
 use chrono::{DateTime, Local};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
-use nix::sys::stat::Mode;
+use nix::sys::stat::{Mode, SFlag, makedev, mknod};
 use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
 use serde::{Deserialize, Serialize};
@@ -299,7 +300,9 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
         None::<&str>,
     )?;
 
-    // TODO: Mount and treat the /dev vfs.
+    // Mount and treat the /dev vfs.
+    setup_dev_vfs()?;
+
     // TODO: Mount and treat the /sys vfs.
 
     // Remove old root after unmounting.
@@ -307,6 +310,116 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
 
     sethostname("container")?;
 
+    Ok(())
+}
+
+fn setup_dev_vfs() -> anyhow::Result<()> {
+    match std::fs::create_dir("/dev") {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            anyhow::bail!("An error occurred when trying to check/create container /dev vfs: {e}")
+        }
+    }
+
+    // First mount a tmpfs on /dev to be able to populate it with mknod calls to create the basic
+    // devices.
+    mount(
+        Some("tmpfs"),
+        "/dev",
+        Some("tmpfs"),
+        MsFlags::MS_STRICTATIME | MsFlags::MS_NOSUID,
+        Some("mode=0755,size=65536k"),
+    )?;
+
+    // We're going to have to call chmod to each device to 666 explicitly, as mknod syscall alone
+    // sets the mode before applying the umask (defaults to 022), making 666 -> 644, and leaving us
+    // to chmod it.
+
+    mknod(
+        "/dev/null",
+        SFlag::S_IFCHR,
+        Mode::from_bits_truncate(0o666),
+        makedev(1, 3),
+    )?;
+    std::fs::set_permissions("/dev/null", std::fs::Permissions::from_mode(0o666))?;
+
+    mknod(
+        "/dev/zero",
+        SFlag::S_IFCHR,
+        Mode::from_bits_truncate(0o666),
+        makedev(1, 5),
+    )?;
+    std::fs::set_permissions("/dev/zero", std::fs::Permissions::from_mode(0o666))?;
+
+    mknod(
+        "/dev/full",
+        SFlag::S_IFCHR,
+        Mode::from_bits_truncate(0o666),
+        makedev(1, 7),
+    )?;
+    std::fs::set_permissions("/dev/full", std::fs::Permissions::from_mode(0o666))?;
+
+    mknod(
+        "/dev/random",
+        SFlag::S_IFCHR,
+        Mode::from_bits_truncate(0o666),
+        makedev(1, 8),
+    )?;
+    std::fs::set_permissions("/dev/random", std::fs::Permissions::from_mode(0o666))?;
+
+    mknod(
+        "/dev/urandom",
+        SFlag::S_IFCHR,
+        Mode::from_bits_truncate(0o666),
+        makedev(1, 9),
+    )?;
+    std::fs::set_permissions("/dev/urandom", std::fs::Permissions::from_mode(0o666))?;
+
+    mknod(
+        "/dev/tty",
+        SFlag::S_IFCHR,
+        Mode::from_bits_truncate(0o666),
+        makedev(5, 0),
+    )?;
+    std::fs::set_permissions("/dev/tty", std::fs::Permissions::from_mode(0o666))?;
+
+    // After creating the necessary devices, we create the typical expected symlinks.
+    std::os::unix::fs::symlink("/proc/self/fd", "/dev/fd")?;
+    std::os::unix::fs::symlink("/proc/self/fd/0", "/dev/stdin")?;
+    std::os::unix::fs::symlink("/proc/self/fd/1", "/dev/stdout")?;
+    std::os::unix::fs::symlink("/proc/self/fd/2", "/dev/stderr")?;
+    std::os::unix::fs::symlink("/proc/kcore", "/dev/core")?;
+
+    // Finally, create the subordinate filesystems (/dev/pts, /dev/shm and /dev/mqueue)
+
+    std::fs::create_dir_all("/dev/pts")?;
+    mount(
+        Some("devpts"),
+        "/dev/pts",
+        Some("devpts"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        Some("newinstance,ptmxmode=0666,mode=0620"),
+    )?;
+    std::os::unix::fs::symlink("/dev/pts/ptmx", "/dev/ptmx")?;
+
+    std::fs::create_dir_all("/dev/mqueue")?;
+    mount(
+        Some("mqueue"),
+        "/dev/mqueue",
+        Some("mqueue"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )?;
+
+    std::fs::create_dir_all("/dev/shm")?;
+    mount(
+        Some("tmpfs"),
+        "/dev/shm",
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        Some("mode=1777,size=67108864"),
+    )?;
     Ok(())
 }
 
