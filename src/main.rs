@@ -306,6 +306,9 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
     // Mount and treat the /sys vfs.
     setup_sys_vfs()?;
 
+    // TODO: Harden container filesystem by making certain parts of /proc read-only and masking
+    // sensitive paths in /proc and /sys.
+
     // Remove old root after unmounting.
     let _ = std::fs::remove_dir("/.oldroot");
 
