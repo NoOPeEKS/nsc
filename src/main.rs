@@ -105,21 +105,22 @@ fn main() -> anyhow::Result<()> {
                             | CloneFlags::CLONE_NEWUTS,
                     )?;
 
-                    let self_cmd = CString::new("/proc/self/exe")?;
-                    let self_args_owned = [
-                        std::ffi::CString::new("nsc")?,
-                        std::ffi::CString::new("init")?,
-                        std::ffi::CString::new(id.as_str())?,
-                        std::ffi::CString::new(rootfs.clone())?,
-                        std::ffi::CString::new(command.clone())?,
-                        std::ffi::CString::new(fifo_path.to_string_lossy().as_ref())?,
-                        std::ffi::CString::new(write_pipe_fd.to_string())?,
-                    ];
-                    let self_args: Vec<&std::ffi::CStr> =
-                        self_args_owned.iter().map(|s| s.as_c_str()).collect();
-                    let empty_env: &[&std::ffi::CStr] = &[];
-                    nix::unistd::execve(self_cmd.as_c_str(), &self_args, empty_env)?;
+                    let err = Command::new("/proc/self/exe")
+                        .arg0("nsc")
+                        .args([
+                            "init",
+                            id.as_str(),
+                            rootfs.as_str(),
+                            command.as_str(),
+                            &fifo_path.to_string_lossy(),
+                            &write_pipe_fd.to_string(),
+                        ])
+                        .env_clear()
+                        .exec();
+                    // Command will replace the current program with the command specified.
+                    // Never returns unless it fails to start the new command.
                     // Now this is inside the "init" match statement and continues there.
+                    return Err(err.into())
                 }
             }
         }
