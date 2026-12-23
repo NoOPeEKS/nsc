@@ -1,4 +1,3 @@
-use std::ffi::CString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -120,7 +119,7 @@ fn main() -> anyhow::Result<()> {
                     // Command will replace the current program with the command specified.
                     // Never returns unless it fails to start the new command.
                     // Now this is inside the "init" match statement and continues there.
-                    return Err(err.into())
+                    return Err(err.into());
                 }
             }
         }
