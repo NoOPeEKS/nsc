@@ -1,16 +1,18 @@
-use nix::mount::umount2;
-use nix::mount::{MntFlags, MsFlags, mount};
-use nix::sched::{CloneFlags, unshare};
-use nix::sys::stat::Mode;
-use nix::sys::wait::waitpid;
-use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
-
 use std::ffi::CString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process;
 use std::process::Command;
-use std::{path::Path, process};
+
+use chrono::{DateTime, Local};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::sched::{CloneFlags, unshare};
+use nix::sys::stat::Mode;
+use nix::sys::wait::waitpid;
+use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
+use serde::{Deserialize, Serialize};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -77,12 +79,18 @@ fn main() -> anyhow::Result<()> {
             match unsafe { fork() }? {
                 ForkResult::Parent { child } => {
                     drop(ready_write);
+                    let mut ctr_state =
+                        ContainerState::new(id, pidfile, rootfs, ContainerStatus::Creating);
+                    ctr_state.save()?;
                     let mut buf: [u8; 1] = [0];
                     // Read only 1 byte that signals child is ready.
                     _ = nix::unistd::read(ready_read, &mut buf)?;
-                    // Create the pid file for the future.
+
+                    ctr_state.update_status(ContainerStatus::Created);
+                    ctr_state.save()?;
+
+                    // Create the pid file for the future reference.
                     std::fs::write(Path::new(pidfile), child.as_raw().to_string())?;
-                    // TODO: Create state file JSON in /run/nsc/<id>/state.json
                     return Ok(());
                 }
                 ForkResult::Child => {
@@ -175,6 +183,9 @@ fn main() -> anyhow::Result<()> {
             // Write 1 byte to the FIFO to wake up the init'd container.
             let mut fifo = std::fs::OpenOptions::new().write(true).open(fifo_path)?;
             fifo.write_all(&[0])?;
+            let mut ctr_state = ContainerState::get_by_id(id)?;
+            ctr_state.update_status(ContainerStatus::Running);
+            ctr_state.save()?;
 
             println!("Container {id} started successfully.");
         }
@@ -297,4 +308,60 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
     sethostname("container")?;
 
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContainerState {
+    id: String,
+    pidfile: String,
+    rootfs: String,
+    status: ContainerStatus,
+    created_at: DateTime<Local>,
+}
+
+impl ContainerState {
+    pub fn new(id: &str, pidfile: &str, rootfs: &str, status: ContainerStatus) -> Self {
+        Self {
+            id: id.to_string(),
+            pidfile: pidfile.to_string(),
+            rootfs: rootfs.to_string(),
+            status,
+            created_at: chrono::offset::Local::now(),
+        }
+    }
+
+    pub fn get_by_id(id: &str) -> anyhow::Result<Self> {
+        let ctr_path = format!("/run/nsc/{id}");
+        let ctr_path = Path::new(&ctr_path);
+        let state_path = ctr_path.join("state.json");
+
+        if !state_path.exists() {
+            anyhow::bail!("Could not get state file of container '{id}'");
+        }
+        let state_str = std::fs::read_to_string(state_path)?;
+        let state: ContainerState = serde_json::from_str(&state_str)?;
+        Ok(state)
+    }
+
+    pub fn update_status(&mut self, status: ContainerStatus) {
+        self.status = status;
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let ctr_path = format!("/run/nsc/{}", self.id);
+        let ctr_path = Path::new(&ctr_path);
+        let state_path = ctr_path.join("state.json");
+        let str_state = serde_json::to_string(&self)?;
+        std::fs::write(&state_path, &str_state)?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum ContainerStatus {
+    Creating,
+    Created,
+    Running,
+    Stopped,
+    Killed,
 }
