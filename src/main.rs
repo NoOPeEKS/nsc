@@ -306,14 +306,84 @@ fn setup_container(rootfs: &Path, id: Option<&str>) -> anyhow::Result<()> {
     // Mount and treat the /sys vfs.
     setup_sys_vfs()?;
 
-    // TODO: Harden container filesystem by making certain parts of /proc read-only and masking
-    // sensitive paths in /proc and /sys.
+    // Harden some files exposed by the kernel to the host and ofc to the container by making them
+    // read-only or masking them completely with /dev/null.
+    harden_vfs_files()?;
 
     // Remove old root after unmounting.
     let _ = std::fs::remove_dir("/.oldroot");
 
     sethostname("container")?;
 
+    Ok(())
+}
+
+fn harden_vfs_files() -> anyhow::Result<()> {
+    // Bind-mount certain files so they're mount points that can be re-mounted as read-only.
+    let bind_files = [
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+    ];
+    for file in bind_files {
+        if !Path::new(file).exists() {
+            continue;
+        }
+        mount(
+            Some(file),
+            file,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )?;
+        mount(
+            None::<&str>,
+            file,
+            None::<&str>,
+            MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )?;
+    }
+
+    // Mask certain files so they don't appear at all inside the container and the container can't
+    // tinker with the host.
+    let mask_files = [
+        "/proc/asound",
+        "/proc/interrupts",
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/latency_stats",
+        "/proc/timer_list",
+        "/proc/timer_stats",
+        "/proc/sched_debug",
+        "/proc/acpi",
+        "/proc/scsi",
+        "/sys/firmware",
+    ];
+    for mfile in mask_files {
+        let pth = Path::new(mfile);
+        if pth.exists() && pth.is_dir() {
+            mount(
+                Some("tmpfs"),
+                mfile,
+                Some("tmpfs"),
+                MsFlags::MS_RDONLY,
+                None::<&str>,
+            )?;
+        } else if pth.exists() && pth.is_file() {
+            mount(
+                Some("/dev/null"),
+                mfile,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+                None::<&str>,
+            )?;
+        } else {
+            continue;
+        }
+    }
     Ok(())
 }
 
