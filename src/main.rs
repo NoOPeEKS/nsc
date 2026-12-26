@@ -68,34 +68,103 @@ fn main() -> anyhow::Result<()> {
             let container_state_path = Path::new(&container_state_path);
             std::fs::create_dir_all(container_state_path)?;
 
+            let (create_shim_read, create_shim_write) = nix::unistd::pipe()?;
+
+            match unsafe { fork() }? {
+                ForkResult::Parent { child: _ } => {
+                    drop(create_shim_write);
+                    let mut buf: [u8; 1] = [0];
+                    _ = nix::unistd::read(create_shim_read, &mut buf)?;
+                    return Ok(());
+                }
+                ForkResult::Child => {
+                    drop(create_shim_read);
+                    // Detach from the caller's terminal.
+                    nix::unistd::setsid()?;
+
+                    // Redirect the process' stdin/out/err to /dev/null.
+                    // TODO: Redirect stdout and stderr to /run/nsc/<id>/container.log later.
+                    let dev_null = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("/dev/null")?;
+                    nix::unistd::dup2_stdin(&dev_null)?;
+                    nix::unistd::dup2_stdout(&dev_null)?;
+                    nix::unistd::dup2_stderr(&dev_null)?;
+
+                    // Execvp into shim subcommand
+                    let err = Command::new("/proc/self/exe")
+                        .arg0("nsc")
+                        .args([
+                            "shim",
+                            id,
+                            rootfs,
+                            command,
+                            pidfile,
+                            &create_shim_write.as_raw_fd().to_string(),
+                        ])
+                        .env_clear()
+                        .exec();
+                    return Err(err.into());
+                }
+            }
+        }
+        "shim" => {
+            let id = &args[2];
+            let rootfs = &args[3];
+            let command = &args[4];
+            let pidfile = Path::new(&args[5]);
+            let create_shim_pipe_fd: std::os::fd::RawFd = args[6].parse()?;
+            // Set child subreaper to true so any orphaned child processes reparent to the
+            // shim instead of to PID 1 (systemd).
+            nix::sys::prctl::set_child_subreaper(true)?;
+
+            let container_state_path = format!("/run/nsc/{id}");
+            let container_state_path = Path::new(&container_state_path);
+
             let fifo_path = container_state_path.join("exec.fifo");
             if !fifo_path.exists() {
                 mkfifo(&fifo_path, Mode::S_IRWXU)?;
             }
 
-            let (ready_read, ready_write) = nix::unistd::pipe()?;
+            let (init_ready_read, init_ready_write) = nix::unistd::pipe()?;
             unshare(CloneFlags::CLONE_NEWPID)?;
 
             match unsafe { fork() }? {
                 ForkResult::Parent { child } => {
-                    drop(ready_write);
-                    let mut ctr_state =
-                        ContainerState::new(id, pidfile, rootfs, ContainerStatus::Creating);
+                    drop(init_ready_write);
+                    let mut ctr_state = ContainerState::new(
+                        id,
+                        pidfile.to_str().unwrap(),
+                        rootfs,
+                        ContainerStatus::Creating,
+                    );
                     ctr_state.save()?;
                     let mut buf: [u8; 1] = [0];
                     // Read only 1 byte that signals child is ready.
-                    _ = nix::unistd::read(ready_read, &mut buf)?;
+                    _ = nix::unistd::read(&init_ready_read, &mut buf)?;
+                    drop(init_ready_read);
 
                     ctr_state.update_status(ContainerStatus::Created);
                     ctr_state.save()?;
 
                     // Create the pid file for the future reference.
                     std::fs::write(Path::new(pidfile), child.as_raw().to_string())?;
-                    return Ok(());
+
+                    // Signal to create that shim is ready to own the init and rest of processes so
+                    // create can exit and shim stays as a "daemon".
+                    let shim_pipe =
+                        unsafe { std::os::fd::BorrowedFd::borrow_raw(create_shim_pipe_fd) };
+                    nix::unistd::write(shim_pipe, &[1])?;
+
+                    // Wait until the child finishes and update the status with stopped.
+                    waitpid(child, None)?;
+                    ctr_state.update_status(ContainerStatus::Stopped);
+                    ctr_state.save()?;
                 }
                 ForkResult::Child => {
-                    drop(ready_read);
-                    let write_pipe_fd = ready_write.as_raw_fd();
+                    drop(init_ready_read);
+                    let write_pipe_fd = init_ready_write.as_raw_fd();
 
                     // Make child get it's own namespaces.
                     unshare(
@@ -103,6 +172,8 @@ fn main() -> anyhow::Result<()> {
                             | CloneFlags::CLONE_NEWNET
                             | CloneFlags::CLONE_NEWUTS,
                     )?;
+
+                    nix::unistd::close(create_shim_pipe_fd)?;
 
                     let err = Command::new("/proc/self/exe")
                         .arg0("nsc")
