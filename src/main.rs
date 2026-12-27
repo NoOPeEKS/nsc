@@ -9,8 +9,9 @@ use std::process::Command;
 use chrono::{DateTime, Local};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
+use nix::sys::signal::Signal;
 use nix::sys::stat::{Mode, SFlag, makedev, mknod};
-use nix::sys::wait::waitpid;
+use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, fork, mkfifo, pivot_root, sethostname};
 use serde::{Deserialize, Serialize};
 
@@ -158,7 +159,24 @@ fn main() -> anyhow::Result<()> {
                     nix::unistd::write(shim_pipe, &[1])?;
 
                     // Wait until the child finishes and update the status with stopped.
-                    waitpid(child, None)?;
+                    match waitpid(child, None)? {
+                        WaitStatus::Exited(_pid, _exit_code) => {
+                            ctr_state.update_status(ContainerStatus::Exited);
+                            ctr_state.save()?;
+                        },
+                        WaitStatus::Signaled(_pid, Signal::SIGKILL, _) => {
+                            ctr_state.update_status(ContainerStatus::Killed);
+                            ctr_state.save()?;
+                        },
+                        WaitStatus::Stopped(_pid, _signal) => {
+                            // Don't know what to do if stopped. Stopped only comes from signals
+                            // like set to background with Ctrl+Z or similar.
+                        },
+                        _ => {
+                            // Don't know what else to do for now.
+                        }
+                    }
+
                     ctr_state.update_status(ContainerStatus::Stopped);
                     ctr_state.save()?;
                 }
@@ -290,19 +308,30 @@ fn main() -> anyhow::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
 
-            // Remove cgroup directory after polling
-            if cgroup_dir.exists() {
-                std::fs::remove_dir(cgroup_dir)?;
-            }
+            let mut state = ContainerState::get_by_id(id)?;
+            state.update_status(ContainerStatus::Killed);
+            state.save()?;
 
-            // Remove runtime state dir altogether too for the container.
+            println!("Container '{id}' killed.");
+        }
+        "remove" => {
+            let id = &args[2];
+            let cgroup_dir = format!("/sys/fs/cgroup/container-{id}");
+            let cgroup_path = Path::new(&cgroup_dir);
+            let cgroup_procs_file = cgroup_path.join("cgroup.procs");
+            if let Ok(content) = std::fs::read_to_string(&cgroup_procs_file)
+                && !content.trim().is_empty()
+            {
+                anyhow::bail!("Cannot remove a container with processes that are still running.");
+            }
+            std::fs::remove_dir(cgroup_dir)?;
+
             let state_dir = format!("/run/nsc/{id}");
             let state_dir = Path::new(&state_dir);
             if state_dir.exists() {
                 std::fs::remove_dir_all(state_dir)?;
             }
-
-            println!("Container '{id}' removed and cleaned up.");
+            println!("Container '{id}' removed.");
         }
         _ => {}
     }
@@ -676,4 +705,5 @@ enum ContainerStatus {
     Running,
     Stopped,
     Killed,
+    Exited,
 }
